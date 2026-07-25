@@ -135,6 +135,13 @@ func registerDiscordCommands(choices []*discordgo.ApplicationCommandOptionChoice
 	dmPermission := false
 	var defaultMemberPermissions int64 = discordgo.PermissionManageServer
 
+	rebootChoices := append([]*discordgo.ApplicationCommandOptionChoice{
+		{
+			Name:  "All Servers",
+			Value: "all",
+		},
+	}, choices...)
+
 	// Define slash commands dynamically inserting the discovered server choices
 	commands := []*discordgo.ApplicationCommand{
 		{
@@ -198,19 +205,25 @@ func registerDiscordCommands(choices []*discordgo.ApplicationCommandOptionChoice
 			},
 		},
 		{
-			Name:                     "update",
-			Description:              "Pull latest image and restart the server container",
+			Name:                     "schedulereboot",
+			Description:              "Schedule server reboot when empty (0 players) to apply mod/game updates",
 			DefaultMemberPermissions: &defaultMemberPermissions,
 			DMPermission:             &dmPermission,
 			Options: []*discordgo.ApplicationCommandOption{
 				{
 					Type:        discordgo.ApplicationCommandOptionString,
-					Description: "The server instance",
+					Description: "The server instance (or 'all')",
 					Name:        "server",
 					Required:    true,
-					Choices:     choices,
+					Choices:     rebootChoices,
 				},
 			},
+		},
+		{
+			Name:                     "pullimage",
+			Description:              "Pull latest Docker container image (acekorneya/asa_server:2_1_latest)",
+			DefaultMemberPermissions: &defaultMemberPermissions,
+			DMPermission:             &dmPermission,
 		},
 		{
 			Name:        "listplayers",
@@ -327,7 +340,38 @@ func handleDiscordInteraction(s *discordgo.Session, i *discordgo.InteractionCrea
 		updateResponse(fmt.Sprintf("🔄 **[POK Update]** Triggering game update orchestration (Fresh Install: %t, Force Immediate Reboot: %t)...", freshInstall, forceReboot))
 		go runUpdateOrchestration(freshInstall, forceReboot)
 
-	case "start", "stop", "restart", "update", "saveworld", "listplayers":
+	case "pullimage":
+		updateResponse("🔄 **[POK Update]** Triggering download of latest Docker image in background...")
+		go func() {
+			_ = pullDockerImage()
+		}()
+
+	case "schedulereboot":
+		serverOpt, exists := optionMap["server"]
+		if !exists {
+			updateResponse("Error: Server parameter required")
+			return
+		}
+		serverKey := serverOpt.StringValue()
+		if serverKey == "all" {
+			scheduled, err := ScheduleAllRestarts(baseDirectory)
+			if err != nil {
+				updateResponse(fmt.Sprintf("Error scheduling reboots: %v", err))
+			} else {
+				updateResponse(fmt.Sprintf("🕒 **[Cluster Maintenance]** Scheduled reboot for all active servers (%v) when empty (0 players).", scheduled))
+			}
+			return
+		}
+
+		server, ok := discordServers[serverKey]
+		if !ok {
+			updateResponse(fmt.Sprintf("Error: Server %q not configured in POK Manager", serverKey))
+			return
+		}
+		ScheduleRestart(server.Name)
+		updateResponse(fmt.Sprintf("🕒 **[Server Maintenance]** Scheduled reboot for server `%s` when empty (0 players).", server.Name))
+
+	case "start", "stop", "restart", "saveworld", "listplayers":
 		serverOpt, exists := optionMap["server"]
 		if !exists {
 			updateResponse("Error: Server parameter required")
@@ -357,7 +401,7 @@ func handleDiscordInteraction(s *discordgo.Session, i *discordgo.InteractionCrea
 				}
 			}()
 		} else {
-			// Container actions: start, stop, restart, update
+			// Container actions: start, stop, restart
 			updateResponse(fmt.Sprintf("Running '%s' action for server %s. Please wait...", cmdName, server.Name))
 
 			go func() {

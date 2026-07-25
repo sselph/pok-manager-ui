@@ -19,17 +19,21 @@ import (
 )
 
 type UpdateState struct {
-	Status                string    `json:"status"` // "idle", "checking", "updating", "starting", "error"
-	Message               string    `json:"message"`
-	CurrentBuild          string    `json:"currentBuild"`
-	LatestBuild           string    `json:"latestBuild"`
-	CurrentVersion        string    `json:"currentVersion"`
-	LatestVersion         string    `json:"latestVersion"`
-	UpdateType            string    `json:"updateType"` // "none", "minor", "major"
-	PendingRestartServers []string  `json:"pendingRestartServers"`
-	LastCheck             time.Time `json:"lastCheck"`
-	UpdateRunning         bool      `json:"updateRunning"`
-	Progress              int       `json:"progress"` // percentage 0-100
+	Status                     string    `json:"status"` // "idle", "checking", "updating", "starting", "error"
+	Message                    string    `json:"message"`
+	CurrentBuild               string    `json:"currentBuild"`
+	LatestBuild                string    `json:"latestBuild"`
+	CurrentVersion             string    `json:"currentVersion"`
+	LatestVersion              string    `json:"latestVersion"`
+	UpdateType                 string    `json:"updateType"` // "none", "minor", "major"
+	PendingRestartServers      []string  `json:"pendingRestartServers"`
+	LastCheck                  time.Time `json:"lastCheck"`
+	UpdateRunning              bool      `json:"updateRunning"`
+	Progress                   int       `json:"progress"` // percentage 0-100
+	DockerImageUpdateAvailable bool      `json:"dockerImageUpdateAvailable"`
+	DockerImageLocalDigest     string    `json:"dockerImageLocalDigest"`
+	DockerImageLatestDigest    string    `json:"dockerImageLatestDigest"`
+	DockerImagePulling         bool      `json:"dockerImagePulling"`
 }
 
 type UpdateSettings struct {
@@ -286,6 +290,165 @@ func setUpdateState(status, message string, currentBuild, latestBuild string) {
 	}
 }
 
+type DockerHubTagResponse struct {
+	Digest string `json:"digest"`
+	Images []struct {
+		Digest string `json:"digest"`
+	} `json:"images"`
+	LastUpdated string `json:"last_updated"`
+}
+
+func checkDockerImageUpdate() {
+	imageName := "acekorneya/asa_server:2_1_latest"
+
+	// 1. Get remote digest from Docker Hub API
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://hub.docker.com/v2/repositories/acekorneya/asa_server/tags/2_1_latest", nil)
+	var remoteDigest string
+	if err == nil {
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil && resp.StatusCode == http.StatusOK {
+			defer resp.Body.Close()
+			var tagResp DockerHubTagResponse
+			if err := json.NewDecoder(resp.Body).Decode(&tagResp); err == nil {
+				if tagResp.Digest != "" {
+					remoteDigest = tagResp.Digest
+				} else if len(tagResp.Images) > 0 {
+					remoteDigest = tagResp.Images[0].Digest
+				}
+			}
+		}
+	}
+
+	// 2. Get local digest via docker inspect (combining Id, RepoDigests, Descriptor)
+	cmd := exec.Command("docker", "inspect", "--format", "{{.Id}} {{range .RepoDigests}}{{.}} {{end}} {{if .Descriptor}}{{.Descriptor.digest}}{{end}}", imageName)
+	output, err := cmd.CombinedOutput()
+	localDigest := strings.TrimSpace(string(output))
+
+	updateStateMu.Lock()
+	defer updateStateMu.Unlock()
+
+	updateState.DockerImageLocalDigest = localDigest
+	updateState.DockerImageLatestDigest = remoteDigest
+
+	if err != nil || localDigest == "" {
+		// Image not found locally
+		if remoteDigest != "" {
+			updateState.DockerImageUpdateAvailable = true
+		}
+		return
+	}
+
+	hasMatch := false
+	if remoteDigest != "" {
+		remoteClean := strings.TrimPrefix(remoteDigest, "sha256:")
+		if strings.Contains(localDigest, remoteDigest) || strings.Contains(localDigest, remoteClean) {
+			hasMatch = true
+		}
+	}
+
+	if remoteDigest != "" && !hasMatch {
+		if !updateState.DockerImageUpdateAvailable {
+			updateState.DockerImageUpdateAvailable = true
+			SendGlobalDiscordMessage(fmt.Sprintf("📢 **[POK Update]** A new Docker container image is available for `%s`!", imageName))
+		}
+	} else {
+		updateState.DockerImageUpdateAvailable = false
+	}
+}
+
+func pullDockerImage() error {
+	imageName := "acekorneya/asa_server:2_1_latest"
+
+	updateStateMu.Lock()
+	if updateState.DockerImagePulling {
+		updateStateMu.Unlock()
+		return fmt.Errorf("Docker image pull is already in progress")
+	}
+	updateState.DockerImagePulling = true
+	updateStateMu.Unlock()
+
+	defer func() {
+		updateStateMu.Lock()
+		updateState.DockerImagePulling = false
+		updateStateMu.Unlock()
+	}()
+
+	SendGlobalDiscordMessage(fmt.Sprintf("🔄 **[POK Update]** Starting download of latest Docker image `%s`...", imageName))
+	log.Printf("[INFO] Pulling latest Docker image: %s...", imageName)
+
+	cmd := exec.Command("docker", "pull", imageName)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		log.Printf("[ERROR] Failed to pull Docker image: %v, output: %s", err, string(output))
+		SendGlobalDiscordMessage(fmt.Sprintf("❌ **[POK Update]** Failed to pull Docker image `%s`: %v", imageName, err))
+		return fmt.Errorf("failed to pull docker image: %w", err)
+	}
+
+	log.Printf("[INFO] Successfully pulled Docker image %s", imageName)
+	SendGlobalDiscordMessage(fmt.Sprintf("✅ **[POK Update]** Docker image `%s` pulled successfully!", imageName))
+
+	checkDockerImageUpdate()
+	return nil
+}
+
+func IsPendingRestart(instanceName string) bool {
+	pendingRestartsMu.Lock()
+	defer pendingRestartsMu.Unlock()
+	return pendingRestarts[instanceName]
+}
+
+func ScheduleRestart(instanceName string) {
+	pendingRestartsMu.Lock()
+	pendingRestarts[instanceName] = true
+	var remaining []string
+	for k := range pendingRestarts {
+		remaining = append(remaining, k)
+	}
+	pendingRestartsMu.Unlock()
+
+	updateStateMu.Lock()
+	updateState.PendingRestartServers = remaining
+	updateStateMu.Unlock()
+
+	startDeferredRestartWorker()
+}
+
+func CancelScheduledRestart(instanceName string) {
+	pendingRestartsMu.Lock()
+	delete(pendingRestarts, instanceName)
+	var remaining []string
+	for k := range pendingRestarts {
+		remaining = append(remaining, k)
+	}
+	pendingRestartsMu.Unlock()
+
+	updateStateMu.Lock()
+	updateState.PendingRestartServers = remaining
+	if len(remaining) == 0 && updateState.UpdateType == "minor" {
+		updateState.UpdateType = "none"
+	}
+	updateStateMu.Unlock()
+}
+
+func ScheduleAllRestarts(baseDir string) ([]string, error) {
+	instances, err := ListInstances(baseDir)
+	if err != nil {
+		return nil, err
+	}
+	var scheduled []string
+	for _, inst := range instances {
+		status, _, _ := GetContainerStatus(inst)
+		if status == "running" {
+			ScheduleRestart(inst)
+			scheduled = append(scheduled, inst)
+		}
+	}
+	return scheduled, nil
+}
+
 func checkUpdatesNow() error {
 	current, err := getLocalBuildID()
 	if err != nil {
@@ -305,6 +468,9 @@ func checkUpdatesNow() error {
 	}
 
 	setUpdateState("idle", fmt.Sprintf("Checked updates: local build %s, latest build %s", current, latest), current, latest)
+
+	go checkDockerImageUpdate()
+
 	return nil
 }
 
@@ -467,7 +633,14 @@ func startDeferredRestartWorker() {
 
 					channelID := cfg.Settings["Discord Channel ID"]
 					if channelID != "" {
-						SendDiscordMessage(channelID, fmt.Sprintf("🟢 **[Server Update]** Server `%s` restarted to load Minor Update%s (0 players online).", instName, verStr))
+						updateStateMu.Lock()
+						upType := updateState.UpdateType
+						updateStateMu.Unlock()
+						if upType == "minor" {
+							SendDiscordMessage(channelID, fmt.Sprintf("🟢 **[Server Update]** Server `%s` restarted to load Minor Update%s (0 players online).", instName, verStr))
+						} else {
+							SendDiscordMessage(channelID, fmt.Sprintf("🟢 **[Server Reboot]** Server `%s` restarted for scheduled reboot / mod update (0 players online).", instName))
+						}
 					}
 
 					if len(remaining) == 0 {
@@ -1024,6 +1197,23 @@ func handleSaveUpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(s)
+}
+
+func handlePullDockerImage(w http.ResponseWriter, r *http.Request) {
+	updateStateMu.Lock()
+	if updateState.DockerImagePulling {
+		updateStateMu.Unlock()
+		writeJSONError(w, "Docker image pull is already in progress", http.StatusConflict)
+		return
+	}
+	updateStateMu.Unlock()
+
+	go func() {
+		_ = pullDockerImage()
+	}()
+
+	w.WriteHeader(http.StatusAccepted)
+	_, _ = w.Write([]byte(`{"status":"accepted","message":"Docker image pull initiated"}`))
 }
 
 // ScanLinesOrCR is a custom split function for bufio.Scanner that splits on either

@@ -10,6 +10,7 @@ interface Server {
   map_name: string
   asa_port: string
   rcon_port: string
+  pending_restart?: boolean
 }
 
 interface ServerCardProps {
@@ -23,7 +24,7 @@ interface ServerCardProps {
 function ServerCard({ server, onActionComplete, onOpenLogs, onOpenConfig, onOpenDelete }: ServerCardProps) {
   const [isActionLoading, setIsActionLoading] = useState(false)
 
-  const handleAction = async (action: 'start' | 'stop' | 'restart' | 'update') => {
+  const handleAction = async (action: 'start' | 'stop' | 'restart' | 'schedule-reboot' | 'cancel-reboot') => {
     setIsActionLoading(true)
     try {
       const response = await fetch(`/api/instances/${server.name}/action`, {
@@ -66,9 +67,10 @@ function ServerCard({ server, onActionComplete, onOpenLogs, onOpenConfig, onOpen
     </svg>
   )
 
-  const renderUploadIcon = () => (
+  const renderClockIcon = () => (
     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>
+      <circle cx="12" cy="12" r="10"/>
+      <polyline points="12 6 12 12 16 14"/>
     </svg>
   )
 
@@ -83,11 +85,18 @@ function ServerCard({ server, onActionComplete, onOpenLogs, onOpenConfig, onOpen
           </span>
         </div>
 
-        {/* Status Badge */}
-        <span className={`status-badge ${isTransitioning ? 'transitioning' : (isRunning ? 'running' : 'stopped')}`}>
-          <span className={`status-indicator ${isTransitioning ? 'transitioning' : (isRunning ? 'running' : 'stopped')} ${isRunning ? 'pulse' : ''}`} />
-          {isTransitioning ? 'Starting' : (isRunning ? (isHealthy ? 'Healthy' : 'Running') : 'Offline')}
-        </span>
+        {/* Status Badges */}
+        <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+          {server.pending_restart && (
+            <span className="status-badge" style={{ background: 'rgba(235,166,42,0.15)', color: '#eba62a', borderColor: 'rgba(235,166,42,0.3)' }}>
+              Reboot Pending
+            </span>
+          )}
+          <span className={`status-badge ${isTransitioning ? 'transitioning' : (isRunning ? 'running' : 'stopped')}`}>
+            <span className={`status-indicator ${isTransitioning ? 'transitioning' : (isRunning ? 'running' : 'stopped')} ${isRunning ? 'pulse' : ''}`} />
+            {isTransitioning ? 'Starting' : (isRunning ? (isHealthy ? 'Healthy' : 'Running') : 'Offline')}
+          </span>
+        </div>
       </div>
 
       {/* Network Info & Ports */}
@@ -178,14 +187,26 @@ function ServerCard({ server, onActionComplete, onOpenLogs, onOpenConfig, onOpen
           {renderRefreshIcon()} Restart
         </button>
 
-        <button 
-          className="btn btn-secondary" 
-          disabled={isActionLoading} 
-          onClick={() => handleAction('update')}
-          title="Pull latest image and restart"
-        >
-          {renderUploadIcon()} Update
-        </button>
+        {server.pending_restart ? (
+          <button 
+            className="btn" 
+            style={{ background: 'rgba(235,166,42,0.2)', color: '#eba62a', borderColor: 'rgba(235,166,42,0.4)' }}
+            disabled={isActionLoading} 
+            onClick={() => handleAction('cancel-reboot')}
+            title="Cancel scheduled reboot when empty"
+          >
+            {renderClockIcon()} Cancel Reboot
+          </button>
+        ) : (
+          <button 
+            className="btn btn-secondary" 
+            disabled={isActionLoading || !isRunning} 
+            onClick={() => handleAction('schedule-reboot')}
+            title="Schedule reboot when server is empty (0 players) to load mod/game updates"
+          >
+            {renderClockIcon()} Reboot Empty
+          </button>
+        )}
 
         <button 
           className="btn btn-secondary" 

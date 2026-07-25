@@ -44,6 +44,10 @@ function Dashboard({ onLogout }: DashboardProps) {
     lastCheck: string
     updateRunning: boolean
     progress: number
+    dockerImageUpdateAvailable?: boolean
+    dockerImageLocalDigest?: string
+    dockerImageLatestDigest?: string
+    dockerImagePulling?: boolean
   }
   const [updates, setUpdates] = useState<UpdateState | null>(null)
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false)
@@ -190,6 +194,42 @@ function Dashboard({ onLogout }: DashboardProps) {
       fetchUpdates()
     } catch (err) {
       console.error('Failed to trigger update:', err)
+    }
+  }
+
+  const [isPullingImage, setIsPullingImage] = useState(false)
+  const handlePullDockerImage = async () => {
+    setIsPullingImage(true)
+    try {
+      const response = await fetch('/api/updates/pull-image', { method: 'POST' })
+      if (!response.ok) {
+        const data = await response.json()
+        throw new Error(data.error || 'Failed to pull docker image')
+      }
+      fetchUpdates()
+    } catch (err: any) {
+      alert(err.message || 'Failed to pull docker image')
+    } finally {
+      setIsPullingImage(false)
+    }
+  }
+
+  const [isSchedulingRebootAll, setIsSchedulingRebootAll] = useState(false)
+  const handleScheduleRebootAll = async () => {
+    if (!window.confirm("Schedule reboot for all running servers as soon as player count reaches 0?")) return
+    setIsSchedulingRebootAll(true)
+    try {
+      const response = await fetch('/api/instances/schedule-reboot-all', { method: 'POST' })
+      if (!response.ok) {
+        const data = await response.json()
+        throw new Error(data.error || 'Failed to schedule reboot for all servers')
+      }
+      fetchDashboardData()
+      fetchUpdates()
+    } catch (err: any) {
+      alert(err.message || 'Failed to schedule reboots')
+    } finally {
+      setIsSchedulingRebootAll(false)
     }
   }
 
@@ -434,17 +474,65 @@ function Dashboard({ onLogout }: DashboardProps) {
                   Apply Update
                 </button>
               )}
-              {updates.pendingRestartServers && updates.pendingRestartServers.length > 0 && !updates.updateRunning && (
+              {updates.dockerImageUpdateAvailable && (
                 <button 
-                  className="btn btn-secondary" 
-                  onClick={() => handleTriggerUpdate(false, true)}
-                  style={{ borderColor: '#f59e0b', color: '#f59e0b' }}
-                  title="Force immediate reboot of all pending servers"
+                  className="btn btn-primary" 
+                  onClick={handlePullDockerImage} 
+                  disabled={isPullingImage || updates.dockerImagePulling}
+                  style={{ background: '#3b82f6', borderColor: '#3b82f6' }}
+                  title="Pull latest Docker container image"
                 >
-                  Force Reboot All
+                  {isPullingImage || updates.dockerImagePulling ? 'Pulling Image...' : 'Pull Image'}
                 </button>
               )}
+              {!updates.dockerImageUpdateAvailable && (
+                <button 
+                  className="btn btn-secondary" 
+                  onClick={handlePullDockerImage} 
+                  disabled={isPullingImage || updates.dockerImagePulling}
+                  title="Manually pull latest Docker container image"
+                >
+                  {isPullingImage || updates.dockerImagePulling ? 'Pulling...' : 'Pull Image'}
+                </button>
+              )}
+              <button 
+                className="btn btn-secondary" 
+                onClick={handleScheduleRebootAll} 
+                disabled={isSchedulingRebootAll}
+                title="Schedule reboot for all running servers as soon as player count reaches 0 (ideal for picking up mod updates)"
+                style={{ borderColor: 'rgba(235,166,42,0.4)', color: '#eba62a' }}
+              >
+                {isSchedulingRebootAll ? 'Scheduling...' : 'Reboot All Empty'}
+              </button>
             </div>
+
+            {updates.dockerImageUpdateAvailable && (
+              <div style={{
+                width: '100%',
+                background: 'rgba(59, 130, 246, 0.1)',
+                border: '1px solid rgba(59, 130, 246, 0.25)',
+                borderRadius: '6px',
+                padding: '0.65rem 1rem',
+                fontSize: '0.85rem',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                color: 'var(--color-text)',
+                marginTop: '0.5rem'
+              }}>
+                <div>
+                  🚀 <strong>Docker Image Update Available!</strong> A new container image for <code>acekorneya/asa_server:2_1_latest</code> is ready to pull.
+                </div>
+                <button 
+                  className="btn btn-primary" 
+                  onClick={handlePullDockerImage} 
+                  disabled={isPullingImage || updates.dockerImagePulling}
+                  style={{ padding: '0.35rem 0.75rem', fontSize: '0.8rem' }}
+                >
+                  {isPullingImage || updates.dockerImagePulling ? 'Pulling Image...' : 'Pull Image Now'}
+                </button>
+              </div>
+            )}
 
             {updates.updateRunning && updates.progress > 0 && (
               <div style={{

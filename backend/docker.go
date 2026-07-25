@@ -93,7 +93,7 @@ func RunDockerCompose(baseDir, instanceName string, action string) error {
 	case "stop":
 		args = []string{"compose", "-f", composePath, "down"}
 	case "restart":
-		args = []string{"compose", "-f", composePath, "restart"}
+		args = []string{"compose", "-f", composePath, "up", "-d", "--force-recreate"}
 	case "pull":
 		args = []string{"compose", "-f", composePath, "pull"}
 	default:

@@ -87,7 +87,7 @@ func main() {
 	registry.Register(&StartCommand{})
 	registry.Register(&StopCommand{})
 	registry.Register(&RestartCommand{})
-	registry.Register(&UpdateCommand{})
+	registry.Register(&ScheduleRebootCommand{})
 	registry.Register(&CreateCommand{})
 	registry.Register(&StatusCommand{})
 	registry.Register(&DeleteCommand{})

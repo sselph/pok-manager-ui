@@ -120,22 +120,27 @@ func (c *RestartCommand) Execute(ctx context.Context, env *CommandEnv, args []st
 	return RunDockerCompose(env.BaseDir, name, "restart")
 }
 
-// UpdateCommand pulls image and restarts
-type UpdateCommand struct{}
+// ScheduleRebootCommand schedules server reboot when empty
+type ScheduleRebootCommand struct{}
 
-func (c *UpdateCommand) Name() string        { return "update" }
-func (c *UpdateCommand) Description() string { return "Pull latest image and restart instance" }
-func (c *UpdateCommand) Execute(ctx context.Context, env *CommandEnv, args []string, writer io.Writer) error {
+func (c *ScheduleRebootCommand) Name() string        { return "schedule-reboot" }
+func (c *ScheduleRebootCommand) Description() string { return "Schedule a server reboot when player count reaches 0" }
+func (c *ScheduleRebootCommand) Execute(ctx context.Context, env *CommandEnv, args []string, writer io.Writer) error {
 	if len(args) < 1 {
 		return fmt.Errorf("instance name required")
 	}
 	name := args[0]
-	_, _ = fmt.Fprintf(writer, "Pulling latest image for %s...\n", name)
-	if err := RunDockerCompose(env.BaseDir, name, "pull"); err != nil {
-		return err
+	if strings.EqualFold(name, "all") {
+		scheduled, err := ScheduleAllRestarts(env.BaseDir)
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(writer, "Reboot scheduled for all active servers: %v\n", scheduled)
+		return nil
 	}
-	_, _ = fmt.Fprintf(writer, "Restarting container for %s...\n", name)
-	return RunDockerCompose(env.BaseDir, name, "restart")
+	ScheduleRestart(name)
+	_, _ = fmt.Fprintf(writer, "Reboot scheduled for instance %s when empty.\n", name)
+	return nil
 }
 
 // OrchestrateUpdateCommand runs the SteamCMD game files update process

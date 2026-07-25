@@ -43,8 +43,10 @@ func (h *Handlers) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/updates/status", h.sm.RequireAuth(handleGetUpdateStatus))
 	mux.HandleFunc("POST /api/updates/check", h.sm.RequireAuth(handleCheckUpdates))
 	mux.HandleFunc("POST /api/updates/trigger", h.sm.RequireAuth(handleTriggerUpdate))
+	mux.HandleFunc("POST /api/updates/pull-image", h.sm.RequireAuth(handlePullDockerImage))
 	mux.HandleFunc("GET /api/updates/settings", h.sm.RequireAuth(handleGetUpdateSettings))
 	mux.HandleFunc("POST /api/updates/settings", h.sm.RequireAuth(handleSaveUpdateSettings))
+	mux.HandleFunc("POST /api/instances/schedule-reboot-all", h.sm.RequireAuth(h.handleScheduleRebootAll))
 }
 
 type LoginRequest struct {
@@ -132,15 +134,16 @@ func (h *Handlers) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 type InstanceListItem struct {
-	Name        string `json:"name"`
-	Status      string `json:"status"`
-	Health      string `json:"health"`
-	CPU         string `json:"cpu"`
-	Mem         string `json:"mem"`
-	SessionName string `json:"session_name"`
-	MapName     string `json:"map_name"`
-	ASAPort     string `json:"asa_port"`
-	RCONPort    string `json:"rcon_port"`
+	Name           string `json:"name"`
+	Status         string `json:"status"`
+	Health         string `json:"health"`
+	CPU            string `json:"cpu"`
+	Mem            string `json:"mem"`
+	SessionName    string `json:"session_name"`
+	MapName        string `json:"map_name"`
+	ASAPort        string `json:"asa_port"`
+	RCONPort       string `json:"rcon_port"`
+	PendingRestart bool   `json:"pending_restart"`
 }
 
 func (h *Handlers) handleInstancesList(w http.ResponseWriter, r *http.Request) {
@@ -169,15 +172,16 @@ func (h *Handlers) handleInstancesList(w http.ResponseWriter, r *http.Request) {
 		}
 
 		list = append(list, InstanceListItem{
-			Name:        inst,
-			Status:      status,
-			Health:      health,
-			CPU:         cpu,
-			Mem:         mem,
-			SessionName: sessionName,
-			MapName:     mapName,
-			ASAPort:     asaPort,
-			RCONPort:    rconPort,
+			Name:           inst,
+			Status:         status,
+			Health:         health,
+			CPU:            cpu,
+			Mem:            mem,
+			SessionName:    sessionName,
+			MapName:        mapName,
+			ASAPort:        asaPort,
+			RCONPort:       rconPort,
+			PendingRestart: IsPendingRestart(inst),
 		})
 	}
 
@@ -268,7 +272,7 @@ func (h *Handlers) handleInstanceUpdate(w http.ResponseWriter, r *http.Request) 
 }
 
 type ActionRequest struct {
-	Action string `json:"action"` // "start", "stop", "restart", "update"
+	Action string `json:"action"` // "start", "stop", "restart", "schedule-reboot", "cancel-reboot"
 }
 
 func (h *Handlers) handleInstanceAction(w http.ResponseWriter, r *http.Request) {
@@ -285,8 +289,29 @@ func (h *Handlers) handleInstanceAction(w http.ResponseWriter, r *http.Request) 
 	}
 
 	action := strings.ToLower(req.Action)
-	if action != "start" && action != "stop" && action != "restart" && action != "update" {
-		writeJSONError(w, "Invalid action, must be start, stop, restart, or update", http.StatusBadRequest)
+	if action != "start" && action != "stop" && action != "restart" && action != "schedule-reboot" && action != "cancel-reboot" {
+		writeJSONError(w, "Invalid action, must be start, stop, restart, schedule-reboot, or cancel-reboot", http.StatusBadRequest)
+		return
+	}
+
+	if action == "schedule-reboot" {
+		ScheduleRestart(name)
+		cfg, err := LoadInstanceConfig(h.baseDir, name)
+		if err == nil {
+			channelID := cfg.Settings["Discord Channel ID"]
+			if channelID != "" {
+				SendDiscordMessage(channelID, fmt.Sprintf("🕒 **[Server Reboot Scheduled]** Server `%s` will reboot when empty (0 players).", name))
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"message": "Reboot scheduled when server is empty"}`))
+		return
+	}
+
+	if action == "cancel-reboot" {
+		CancelScheduledRestart(name)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"message": "Scheduled reboot cancelled"}`))
 		return
 	}
 
@@ -298,6 +323,22 @@ func (h *Handlers) handleInstanceAction(w http.ResponseWriter, r *http.Request) 
 
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(fmt.Sprintf(`{"message": "Action %s initiated"}`, action)))
+}
+
+func (h *Handlers) handleScheduleRebootAll(w http.ResponseWriter, r *http.Request) {
+	scheduled, err := ScheduleAllRestarts(h.baseDir)
+	if err != nil {
+		writeJSONError(w, fmt.Sprintf("Failed to schedule reboots: %v", err), http.StatusInternalServerError)
+		return
+	}
+	if len(scheduled) > 0 {
+		SendGlobalDiscordMessage(fmt.Sprintf("🕒 **[Cluster Maintenance]** Reboot scheduled for all active servers (%v) when empty (0 players).", scheduled))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{
+		"message":   fmt.Sprintf("Scheduled reboot for %d servers", len(scheduled)),
+		"scheduled": scheduled,
+	})
 }
 
 func (h *Handlers) handleInstanceLogs(w http.ResponseWriter, r *http.Request) {
