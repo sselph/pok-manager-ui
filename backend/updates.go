@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"debug/pe"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
 )
 
 type UpdateState struct {
@@ -510,8 +513,73 @@ type ActiveInstance struct {
 	Password string
 }
 
+var reValidArkVersion = regexp.MustCompile(`^[0-9]+(?:\.[0-9]+)+$`)
+
+func extractArkVersionFromRsrc(rsrc []byte) (string, error) {
+	keyUnits := utf16.Encode([]rune("ArkVersion\x00"))
+	needle := make([]byte, len(keyUnits)*2)
+	for i, u := range keyUnits {
+		binary.LittleEndian.PutUint16(needle[i*2:], u)
+	}
+
+	idx := bytes.Index(rsrc, needle)
+	if idx == -1 {
+		return "", fmt.Errorf("ArkVersion key not found in PE .rsrc section")
+	}
+
+	pos := idx + len(needle)
+	// Skip 4-byte alignment padding null UTF-16LE code units
+	for pos+2 <= len(rsrc) && rsrc[pos] == 0 && rsrc[pos+1] == 0 {
+		pos += 2
+	}
+
+	var units []uint16
+	for i := 0; i < 64 && pos+2 <= len(rsrc); i++ {
+		u := binary.LittleEndian.Uint16(rsrc[pos:])
+		if u == 0 {
+			break
+		}
+		units = append(units, u)
+		pos += 2
+	}
+
+	ver := strings.TrimSpace(string(utf16.Decode(units)))
+	if !reValidArkVersion.MatchString(ver) {
+		return "", fmt.Errorf("invalid ArkVersion value %q in PE .rsrc section", ver)
+	}
+	return ver, nil
+}
+
+func readArkVersionFromPE(targetPath string) (string, error) {
+	exePath := filepath.Join(targetPath, "ShooterGame", "Binaries", "Win64", "ArkAscendedServer.exe")
+	f, err := pe.Open(exePath)
+	if err != nil {
+		return "", fmt.Errorf("failed to open PE file %s: %w", exePath, err)
+	}
+	defer f.Close()
+
+	sec := f.Section(".rsrc")
+	if sec == nil {
+		return "", fmt.Errorf(".rsrc section not found in %s", exePath)
+	}
+	data, err := sec.Data()
+	if err != nil {
+		return "", fmt.Errorf("failed to read .rsrc section from %s: %w", exePath, err)
+	}
+	return extractArkVersionFromRsrc(data)
+}
+
 func probeGameVersion(targetPath string) (string, error) {
 	log.Printf("[INFO] Probing ARK game version from target directory: %s", targetPath)
+
+	// 1. Primary: Read ArkVersion directly from ArkAscendedServer.exe PE metadata
+	if ver, err := readArkVersionFromPE(targetPath); err == nil && ver != "" {
+		log.Printf("[INFO] Detected ARK Version from PE metadata: v%s", ver)
+		return ver, nil
+	} else if err != nil {
+		log.Printf("[WARNING] PE version detection failed (%v), falling back to Docker probe...", err)
+	}
+
 	hostPath := os.Getenv("HOST_BASE_DIR")
 	if hostPath == "" {
 		hostPath = updateBaseDir
@@ -531,10 +599,11 @@ func probeGameVersion(targetPath string) (string, error) {
 		"--name", "pok_version_probe",
 		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		"--entrypoint", "/bin/bash",
+		"--security-opt", "seccomp=unconfined",
 		"-e", "MAP_NAME=InvalidMapName",
 		"-v", fmt.Sprintf("%s:/home/pok/arkserver", hostTargetMount),
 		"acekorneya/asa_server:2_1_latest",
-		"-c", "timeout 25 /home/pok/scripts/launch_ASA.sh",
+		"-c", "timeout 60 /home/pok/scripts/launch_ASA.sh",
 	)
 
 	outBuf := &bytes.Buffer{}
@@ -545,7 +614,7 @@ func probeGameVersion(targetPath string) (string, error) {
 
 	reVersion := regexp.MustCompile(`ARK Version:\s*([0-9.]+)`)
 
-	// 1. Primary: Read ShooterGame.log written on disk by ArkAscendedServer.exe
+	// 2. Read ShooterGame.log written on disk by ArkAscendedServer.exe
 	if content, err := os.ReadFile(logPathOnHost); err == nil {
 		if matches := reVersion.FindAllStringSubmatch(string(content), -1); len(matches) > 0 {
 			last := matches[len(matches)-1]
@@ -557,7 +626,7 @@ func probeGameVersion(targetPath string) (string, error) {
 		}
 	}
 
-	// 2. Secondary: Fallback to container stdout/stderr
+	// 3. Fallback to container stdout/stderr
 	output := outBuf.String()
 	if matches := reVersion.FindAllStringSubmatch(output, -1); len(matches) > 0 {
 		last := matches[len(matches)-1]
@@ -568,7 +637,8 @@ func probeGameVersion(targetPath string) (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("version string not found in probe log file or stdout")
+	log.Printf("[WARNING] Docker version probe output (version not found): %s", output)
+	return "", fmt.Errorf("version string not found in PE metadata, probe log file, or stdout")
 }
 
 func waitForWorldSaveComplete(logPath string, startOffset int64, timeout, pollInterval time.Duration) bool {
@@ -966,7 +1036,12 @@ func runUpdateOrchestration(forceFreshInstall bool, forceImmediateReboot bool) {
 	}
 
 	updateType := "minor"
-	if probeErr == nil && probedVersion != "" {
+	if probeErr != nil {
+		log.Printf("[WARNING] Failed to detect new game version from staged files: %v", probeErr)
+		updateStateMu.Lock()
+		updateState.LatestVersion = ""
+		updateStateMu.Unlock()
+	} else if probedVersion != "" {
 		updateStateMu.Lock()
 		updateState.LatestVersion = probedVersion
 		updateStateMu.Unlock()
@@ -1127,6 +1202,13 @@ func runUpdateOrchestration(forceFreshInstall bool, forceImmediateReboot bool) {
 }
 
 func initCurrentVersion(baseDir string) {
+	livePath := filepath.Join(baseDir, "ServerFiles", "arkserver")
+	if ver, err := readArkVersionFromPE(livePath); err == nil && ver != "" {
+		log.Printf("[INFO] Initialized current ARK Version from PE metadata: v%s", ver)
+		SetCachedCurrentArkVersion(ver)
+		return
+	}
+
 	instanceNames, err := ListInstances(baseDir)
 	if err != nil {
 		return
@@ -1167,7 +1249,6 @@ func initCurrentVersion(baseDir string) {
 		}
 	}
 
-	livePath := filepath.Join(baseDir, "ServerFiles", "arkserver")
 	if _, err := os.Stat(filepath.Join(livePath, "ShooterGame")); err == nil {
 		if ver, err := probeGameVersion(livePath); err == nil && ver != "" {
 			log.Printf("[INFO] Initialized current ARK Version from live directory probe: v%s", ver)
