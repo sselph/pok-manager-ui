@@ -138,3 +138,74 @@ func TestWaitForWorldSaveComplete(t *testing.T) {
 		}
 	})
 }
+
+func TestMatchesLocalDockerImage(t *testing.T) {
+	tests := []struct {
+		name          string
+		inspectJSON   string
+		remoteDigests []string
+		wantMatch     bool
+		wantErr       bool
+	}{
+		{
+			name: "classic Docker JSON matches via RepoDigests",
+			inspectJSON: `[{
+				"Id": "sha256:1111111111111111",
+				"RepoDigests": ["acekorneya/asa_server@sha256:546c68b3762bad4e27d36f5a9e15d5529843c50534391a483503a7c2cc234310"]
+			}]`,
+			remoteDigests: []string{"sha256:546c68b3762bad4e27d36f5a9e15d5529843c50534391a483503a7c2cc234310"},
+			wantMatch:     true,
+		},
+		{
+			name: "containerd store JSON matches via Descriptor.digest",
+			inspectJSON: `[{
+				"Id": "sha256:2222222222222222",
+				"RepoDigests": [],
+				"Descriptor": {"digest": "sha256:abcdef0123456789"}
+			}]`,
+			remoteDigests: []string{"sha256:abcdef0123456789"},
+			wantMatch:     true,
+		},
+		{
+			name: "multi-arch remote digests list matches one platform",
+			inspectJSON: `[{
+				"Id": "sha256:3333333333333333",
+				"RepoDigests": ["acekorneya/asa_server@sha256:platformamd64"]
+			}]`,
+			remoteDigests: []string{"sha256:manifestindex", "sha256:platformamd64", "sha256:platformarm64"},
+			wantMatch:     true,
+		},
+		{
+			name: "mismatched digest returns false",
+			inspectJSON: `[{
+				"Id": "sha256:4444444444444444",
+				"RepoDigests": ["acekorneya/asa_server@sha256:olddigest"]
+			}]`,
+			remoteDigests: []string{"sha256:newdigest"},
+			wantMatch:     false,
+		},
+		{
+			name:        "empty array returns error",
+			inspectJSON: `[]`,
+			wantErr:     true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, got, err := matchesLocalDockerImage([]byte(tc.inspectJSON), tc.remoteDigests)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.wantMatch {
+				t.Fatalf("got matched=%v, want %v", got, tc.wantMatch)
+			}
+		})
+	}
+}

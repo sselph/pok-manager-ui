@@ -312,15 +312,60 @@ type DockerHubTagResponse struct {
 	LastUpdated string `json:"last_updated"`
 }
 
+type dockerImageInspectInfo struct {
+	ID          string   `json:"Id"`
+	RepoDigests []string `json:"RepoDigests"`
+	Descriptor  *struct {
+		Digest string `json:"digest"`
+	} `json:"Descriptor"`
+}
+
+func matchesLocalDockerImage(inspectJSON []byte, remoteDigests []string) (localSummary string, matched bool, err error) {
+	var infos []dockerImageInspectInfo
+	if err := json.Unmarshal(inspectJSON, &infos); err != nil {
+		return "", false, fmt.Errorf("failed to parse docker image inspect JSON: %w", err)
+	}
+	if len(infos) == 0 {
+		return "", false, fmt.Errorf("docker image inspect returned empty array")
+	}
+
+	info := infos[0]
+	var parts []string
+	if info.ID != "" {
+		parts = append(parts, info.ID)
+	}
+	for _, rd := range info.RepoDigests {
+		if rd != "" {
+			parts = append(parts, rd)
+		}
+	}
+	if info.Descriptor != nil && info.Descriptor.Digest != "" {
+		parts = append(parts, info.Descriptor.Digest)
+	}
+	localSummary = strings.Join(parts, " ")
+
+	for _, rd := range remoteDigests {
+		if rd == "" {
+			continue
+		}
+		rdClean := strings.TrimPrefix(rd, "sha256:")
+		if strings.Contains(localSummary, rd) || strings.Contains(localSummary, rdClean) {
+			return localSummary, true, nil
+		}
+	}
+	return localSummary, false, nil
+}
+
 func checkDockerImageUpdate() {
 	imageName := "acekorneya/asa_server:2_1_latest"
 
-	// 1. Get remote digest from Docker Hub API
+	// 1. Get remote digest(s) from Docker Hub API
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, "GET", "https://hub.docker.com/v2/repositories/acekorneya/asa_server/tags/2_1_latest", nil)
 	var remoteDigest string
+	var remoteDigests []string
 	if err == nil {
 		resp, err := http.DefaultClient.Do(req)
 		if err == nil && resp.StatusCode == http.StatusOK {
@@ -329,41 +374,49 @@ func checkDockerImageUpdate() {
 			if err := json.NewDecoder(resp.Body).Decode(&tagResp); err == nil {
 				if tagResp.Digest != "" {
 					remoteDigest = tagResp.Digest
-				} else if len(tagResp.Images) > 0 {
+					remoteDigests = append(remoteDigests, tagResp.Digest)
+				}
+				for _, img := range tagResp.Images {
+					if img.Digest != "" {
+						remoteDigests = append(remoteDigests, img.Digest)
+					}
+				}
+				if remoteDigest == "" && len(tagResp.Images) > 0 {
 					remoteDigest = tagResp.Images[0].Digest
 				}
 			}
 		}
 	}
 
-	// 2. Get local digest via docker inspect (combining Id, RepoDigests, Descriptor)
-	cmd := exec.Command("docker", "inspect", "--format", "{{.Id}} {{range .RepoDigests}}{{.}} {{end}} {{if .Descriptor}}{{.Descriptor.digest}}{{end}}", imageName)
+	// 2. Get local image metadata via JSON output (works across Docker CLI/Engine versions
+	// regardless of whether the Descriptor field exists in Go templates).
+	cmd := exec.Command("docker", "image", "inspect", imageName)
 	output, err := cmd.CombinedOutput()
-	localDigest := strings.TrimSpace(string(output))
 
 	updateStateMu.Lock()
 	defer updateStateMu.Unlock()
 
-	updateState.DockerImageLocalDigest = localDigest
 	updateState.DockerImageLatestDigest = remoteDigest
 
-	if err != nil || localDigest == "" {
-		// Image not found locally
-		if remoteDigest != "" {
+	if err != nil {
+		outStr := strings.TrimSpace(string(output))
+		log.Printf("[WARNING] docker image inspect failed for %s: %v (output: %s)", imageName, err, outStr)
+		if (strings.Contains(outStr, "No such image") || strings.Contains(outStr, "No such object")) && remoteDigest != "" {
+			updateState.DockerImageLocalDigest = ""
 			updateState.DockerImageUpdateAvailable = true
 		}
 		return
 	}
 
-	hasMatch := false
-	if remoteDigest != "" {
-		remoteClean := strings.TrimPrefix(remoteDigest, "sha256:")
-		if strings.Contains(localDigest, remoteDigest) || strings.Contains(localDigest, remoteClean) {
-			hasMatch = true
-		}
+	localSummary, hasMatch, parseErr := matchesLocalDockerImage(output, remoteDigests)
+	if parseErr != nil {
+		log.Printf("[WARNING] Failed to inspect local Docker image %s: %v", imageName, parseErr)
+		return
 	}
 
-	if remoteDigest != "" && !hasMatch {
+	updateState.DockerImageLocalDigest = localSummary
+
+	if len(remoteDigests) > 0 && !hasMatch {
 		if !updateState.DockerImageUpdateAvailable {
 			updateState.DockerImageUpdateAvailable = true
 			SendGlobalDiscordMessage(fmt.Sprintf("📢 **[POK Update]** A new Docker container image is available for `%s`!", imageName))
