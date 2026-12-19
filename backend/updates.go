@@ -181,7 +181,17 @@ func getLatestBuildID() (string, error) {
 
 	// 2. Fallback to running steamcmd in a temporary docker container
 	log.Printf("SteamCMD API failed or returned invalid data. Falling back to temporary container check...")
-	cmd := exec.Command("docker", "run", "--rm", "acekorneya/asa_server:2_1_latest", "/opt/steamcmd/steamcmd.sh", "+login", "anonymous", "+app_info_print", "2430930", "+quit")
+	_ = exec.Command("docker", "rm", "-f", "pok_buildid_check").Run()
+	cmdCtx, cmdCancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cmdCancel()
+	defer func() { _ = exec.Command("docker", "rm", "-f", "pok_buildid_check").Run() }()
+
+	cmd := exec.CommandContext(cmdCtx, "docker", "run", "--rm",
+		"--name", "pok_buildid_check",
+		"--entrypoint", "/opt/steamcmd/steamcmd.sh",
+		"acekorneya/asa_server:2_1_latest",
+		"+login", "anonymous", "+app_info_print", "2430930", "+quit",
+	)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("failed to run steamcmd in fallback container: %v, output: %s", err, string(output))
