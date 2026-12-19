@@ -253,3 +253,43 @@ func (c *DeleteCommand) Execute(ctx context.Context, env *CommandEnv, args []str
 	_, _ = fmt.Fprintf(writer, "Instance %s deleted successfully.\n", name)
 	return nil
 }
+
+// RconCommand executes a raw RCON command on an instance
+type RconCommand struct{}
+
+func (c *RconCommand) Name() string        { return "rcon" }
+func (c *RconCommand) Description() string { return "Execute an RCON command on a server instance" }
+func (c *RconCommand) Execute(ctx context.Context, env *CommandEnv, args []string, writer io.Writer) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: rcon <instance_name> <rcon_command>")
+	}
+	name := args[0]
+	rconCmd := strings.Join(args[1:], " ")
+
+	cfg, err := LoadInstanceConfig(env.BaseDir, name)
+	if err != nil {
+		return fmt.Errorf("failed to load config for %s: %w", name, err)
+	}
+
+	port := cfg.Settings["RCON Port"]
+	pass := cfg.Settings["Admin Password"]
+	if port == "" || pass == "" {
+		return fmt.Errorf("RCON port or admin password missing for instance %s", name)
+	}
+
+	status, _, _ := GetContainerStatus(name)
+	if status != "running" {
+		return fmt.Errorf("instance %s is not running", name)
+	}
+
+	output, err := runRconCommand(port, pass, rconCmd)
+	if err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(output) == "" {
+		output = "Command executed successfully (no output)."
+	}
+	_, _ = fmt.Fprintln(writer, output)
+	return nil
+}

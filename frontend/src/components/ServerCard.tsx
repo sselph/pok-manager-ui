@@ -19,9 +19,10 @@ interface ServerCardProps {
   onOpenLogs: (name: string) => void
   onOpenConfig: (name: string) => void
   onOpenDelete: (name: string) => void
+  onOpenRcon: (name: string) => void
 }
 
-function ServerCard({ server, onActionComplete, onOpenLogs, onOpenConfig, onOpenDelete }: ServerCardProps) {
+function ServerCard({ server, onActionComplete, onOpenLogs, onOpenConfig, onOpenDelete, onOpenRcon }: ServerCardProps) {
   const [isActionLoading, setIsActionLoading] = useState(false)
 
   const handleAction = async (action: 'start' | 'stop' | 'restart' | 'schedule-reboot' | 'cancel-reboot') => {
@@ -207,6 +208,19 @@ function ServerCard({ server, onActionComplete, onOpenLogs, onOpenConfig, onOpen
             {renderClockIcon()} Reboot Empty
           </button>
         )}
+
+        <button 
+          className="btn btn-secondary" 
+          disabled={!isRunning}
+          onClick={() => onOpenRcon(server.name)}
+          title="Open interactive RCON console and quick action presets"
+        >
+          {/* Lightning Icon */}
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" fill="currentColor"/>
+          </svg>
+          RCON
+        </button>
 
         <button 
           className="btn btn-secondary" 

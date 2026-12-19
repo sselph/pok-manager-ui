@@ -120,6 +120,8 @@ The Web Manager registers native Discord Slash Commands on boot:
 *   `/restart server:<instance>`: Restarts the specified server instance container cleanly.
 *   `/schedulereboot server:<instance|all>`: Schedules server reboot as soon as player count hits 0 (to pick up mod/game updates).
 *   `/pullimage`: Pulls the latest container image (`acekorneya/asa_server:2_1_latest`).
+*   `/rcon server:<instance> command:<cmd>`: Executes any raw RCON command on the specified server.
+*   `/dinowipe server:<instance>`: Wipes all wild dinos (`DestroyWildDinos`).
 *   `/saveworld server:<instance>`: Executes an RCON `SaveWorld` command to force an immediate save.
 *   `/forceupdate [fresh_install:bool] [force_reboot:bool]`: Triggers global ARK game update orchestration.
     *   `fresh_install`: Wipes server files and re-downloads game binaries from scratch.

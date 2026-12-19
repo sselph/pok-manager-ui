@@ -226,6 +226,42 @@ func registerDiscordCommands(choices []*discordgo.ApplicationCommandOptionChoice
 			DMPermission:             &dmPermission,
 		},
 		{
+			Name:                     "rcon",
+			Description:              "Execute custom RCON command on a server instance",
+			DefaultMemberPermissions: &defaultMemberPermissions,
+			DMPermission:             &dmPermission,
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Description: "The server instance",
+					Name:        "server",
+					Required:    true,
+					Choices:     choices,
+				},
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Description: "The RCON command string (e.g. SetTimeOfDay 12:00)",
+					Name:        "command",
+					Required:    true,
+				},
+			},
+		},
+		{
+			Name:                     "dinowipe",
+			Description:              "Destroy all wild dinos on a server instance (DestroyWildDinos)",
+			DefaultMemberPermissions: &defaultMemberPermissions,
+			DMPermission:             &dmPermission,
+			Options: []*discordgo.ApplicationCommandOption{
+				{
+					Type:        discordgo.ApplicationCommandOptionString,
+					Description: "The server instance",
+					Name:        "server",
+					Required:    true,
+					Choices:     choices,
+				},
+			},
+		},
+		{
 			Name:        "listplayers",
 			Description: "Command to list players currently connected (via RCON)",
 			Options: []*discordgo.ApplicationCommandOption{
@@ -370,6 +406,46 @@ func handleDiscordInteraction(s *discordgo.Session, i *discordgo.InteractionCrea
 		}
 		ScheduleRestart(server.Name)
 		updateResponse(fmt.Sprintf("🕒 **[Server Maintenance]** Scheduled reboot for server `%s` when empty (0 players).", server.Name))
+
+	case "rcon", "dinowipe":
+		serverOpt, exists := optionMap["server"]
+		if !exists {
+			updateResponse("Error: Server parameter required")
+			return
+		}
+		serverKey := serverOpt.StringValue()
+		server, ok := discordServers[serverKey]
+		if !ok {
+			updateResponse(fmt.Sprintf("Error: Server %q not configured in POK Manager", serverKey))
+			return
+		}
+
+		var rconCmd string
+		switch cmdName {
+		case "rcon":
+			if opt, exists := optionMap["command"]; exists {
+				rconCmd = opt.StringValue()
+			} else {
+				updateResponse("Error: RCON command parameter required")
+				return
+			}
+		case "dinowipe":
+			rconCmd = "DestroyWildDinos"
+		}
+
+		go func() {
+			resp, err := runRconCommand(server.RconPort, server.Password, rconCmd)
+			if err != nil {
+				updateResponse(fmt.Sprintf("Error executing RCON command on %s: %v", server.Name, err))
+			} else {
+				if strings.TrimSpace(resp) == "" {
+					resp = fmt.Sprintf("Command `%s` executed successfully on server %s.", rconCmd, server.Name)
+				} else {
+					resp = fmt.Sprintf("```\n%s\n```", resp)
+				}
+				updateResponse(resp)
+			}
+		}()
 
 	case "start", "stop", "restart", "saveworld", "listplayers":
 		serverOpt, exists := optionMap["server"]

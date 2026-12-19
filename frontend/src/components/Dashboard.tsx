@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import ServerCard from './ServerCard.tsx'
 import LogsModal from './LogsModal.tsx'
 import ConfigModal from './ConfigModal.tsx'
+import RconModal from './RconModal.tsx'
 
 interface DashboardProps {
   onLogout: () => void
@@ -64,6 +65,7 @@ function Dashboard({ onLogout }: DashboardProps) {
   // Overlay States
   const [activeLogsInstance, setActiveLogsInstance] = useState<string | null>(null)
   const [activeConfigInstance, setActiveConfigInstance] = useState<string | null>(null)
+  const [activeRconInstance, setActiveRconInstance] = useState<string | null>(null)
   const [showCreateModal, setShowCreateModal] = useState(false)
   const [newInstanceName, setNewInstanceName] = useState('')
   const [isCreating, setIsCreating] = useState(false)
@@ -616,6 +618,7 @@ function Dashboard({ onLogout }: DashboardProps) {
                 onActionComplete={fetchDashboardData}
                 onOpenLogs={(name) => setActiveLogsInstance(name)}
                 onOpenConfig={(name) => setActiveConfigInstance(name)}
+                onOpenRcon={(name) => setActiveRconInstance(name)}
                 onOpenDelete={(name) => {
                   setActiveDeleteInstance(name)
                   setDeleteConfirmationInput('')
@@ -644,6 +647,13 @@ function Dashboard({ onLogout }: DashboardProps) {
         <LogsModal
           instanceName={activeLogsInstance}
           onClose={() => setActiveLogsInstance(null)}
+        />
+      )}
+
+      {activeRconInstance && (
+        <RconModal
+          instanceName={activeRconInstance}
+          onClose={() => setActiveRconInstance(null)}
         />
       )}
 

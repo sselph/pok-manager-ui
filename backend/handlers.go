@@ -36,6 +36,7 @@ func (h *Handlers) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/instances/{name}", h.sm.RequireAuth(h.handleInstanceGet))
 	mux.HandleFunc("PUT /api/instances/{name}", h.sm.RequireAuth(h.handleInstanceUpdate))
 	mux.HandleFunc("POST /api/instances/{name}/action", h.sm.RequireAuth(h.handleInstanceAction))
+	mux.HandleFunc("POST /api/instances/{name}/rcon", h.sm.RequireAuth(h.handleInstanceRcon))
 	mux.HandleFunc("DELETE /api/instances/{name}", h.sm.RequireAuth(h.handleInstanceDelete))
 	mux.HandleFunc("GET /api/instances/{name}/logs", h.sm.RequireAuth(h.handleInstanceLogs))
 
@@ -419,4 +420,63 @@ func (h *Handlers) handleInstanceDelete(w http.ResponseWriter, r *http.Request) 
 
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(`{"message": "Instance deleted successfully"}`))
+}
+
+type RconRequest struct {
+	Command string `json:"command"`
+}
+
+type RconResponse struct {
+	Command  string `json:"command"`
+	Response string `json:"response"`
+}
+
+func (h *Handlers) handleInstanceRcon(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if name == "" {
+		writeJSONError(w, "Instance name required", http.StatusBadRequest)
+		return
+	}
+
+	var req RconRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Command) == "" {
+		writeJSONError(w, "Command cannot be empty", http.StatusBadRequest)
+		return
+	}
+
+	cfg, err := LoadInstanceConfig(h.baseDir, name)
+	if err != nil {
+		writeJSONError(w, fmt.Sprintf("Failed to load instance config: %v", err), http.StatusNotFound)
+		return
+	}
+
+	rconPort := cfg.Settings["RCON Port"]
+	pass := cfg.Settings["Admin Password"]
+	if rconPort == "" || pass == "" {
+		writeJSONError(w, "RCON is not configured for this server instance", http.StatusBadRequest)
+		return
+	}
+
+	status, _, _ := GetContainerStatus(name)
+	if status != "running" {
+		writeJSONError(w, fmt.Sprintf("Server %s is not running (status: %s)", name, status), http.StatusBadRequest)
+		return
+	}
+
+	cmd := strings.TrimSpace(req.Command)
+	resp, err := runRconCommand(rconPort, pass, cmd)
+	if err != nil {
+		writeJSONError(w, fmt.Sprintf("RCON execution error: %v", err), http.StatusInternalServerError)
+		return
+	}
+
+	if strings.TrimSpace(resp) == "" {
+		resp = "Command executed successfully (no output)"
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(RconResponse{
+		Command:  cmd,
+		Response: resp,
+	})
 }
