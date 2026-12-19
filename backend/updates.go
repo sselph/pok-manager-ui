@@ -571,74 +571,12 @@ func readArkVersionFromPE(targetPath string) (string, error) {
 
 func probeGameVersion(targetPath string) (string, error) {
 	log.Printf("[INFO] Probing ARK game version from target directory: %s", targetPath)
-
-	// 1. Primary: Read ArkVersion directly from ArkAscendedServer.exe PE metadata
-	if ver, err := readArkVersionFromPE(targetPath); err == nil && ver != "" {
-		log.Printf("[INFO] Detected ARK Version from PE metadata: v%s", ver)
-		return ver, nil
-	} else if err != nil {
-		log.Printf("[WARNING] PE version detection failed (%v), falling back to Docker probe...", err)
-	}
-
-	hostPath := os.Getenv("HOST_BASE_DIR")
-	if hostPath == "" {
-		hostPath = updateBaseDir
-	}
-
-	relPath, err := filepath.Rel(updateBaseDir, targetPath)
+	ver, err := readArkVersionFromPE(targetPath)
 	if err != nil {
-		relPath = "ServerFiles/arkserver_temp"
+		return "", err
 	}
-	hostTargetMount := fmt.Sprintf("%s/%s", hostPath, relPath)
-
-	logPathOnHost := filepath.Join(targetPath, "ShooterGame", "Saved", "Logs", "ShooterGame.log")
-	_ = os.Remove(logPathOnHost) // Clear old probe log if any
-
-	_ = exec.Command("docker", "rm", "-f", "pok_version_probe").Run()
-	cmd := exec.Command("docker", "run", "--rm",
-		"--name", "pok_version_probe",
-		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
-		"--entrypoint", "/bin/bash",
-		"--security-opt", "seccomp=unconfined",
-		"-e", "MAP_NAME=InvalidMapName",
-		"-v", fmt.Sprintf("%s:/home/pok/arkserver", hostTargetMount),
-		"acekorneya/asa_server:2_1_latest",
-		"-c", "timeout 60 /home/pok/scripts/launch_ASA.sh",
-	)
-
-	outBuf := &bytes.Buffer{}
-	cmd.Stdout = outBuf
-	cmd.Stderr = outBuf
-
-	_ = cmd.Run()
-
-	reVersion := regexp.MustCompile(`ARK Version:\s*([0-9.]+)`)
-
-	// 2. Read ShooterGame.log written on disk by ArkAscendedServer.exe
-	if content, err := os.ReadFile(logPathOnHost); err == nil {
-		if matches := reVersion.FindAllStringSubmatch(string(content), -1); len(matches) > 0 {
-			last := matches[len(matches)-1]
-			if len(last) >= 2 {
-				ver := strings.TrimSpace(last[1])
-				log.Printf("[INFO] Successfully probed ARK Version from disk log: %s", ver)
-				return ver, nil
-			}
-		}
-	}
-
-	// 3. Fallback to container stdout/stderr
-	output := outBuf.String()
-	if matches := reVersion.FindAllStringSubmatch(output, -1); len(matches) > 0 {
-		last := matches[len(matches)-1]
-		if len(last) >= 2 {
-			ver := strings.TrimSpace(last[1])
-			log.Printf("[INFO] Successfully probed ARK Version from container stdout: %s", ver)
-			return ver, nil
-		}
-	}
-
-	log.Printf("[WARNING] Docker version probe output (version not found): %s", output)
-	return "", fmt.Errorf("version string not found in PE metadata, probe log file, or stdout")
+	log.Printf("[INFO] Detected ARK Version from PE metadata: v%s", ver)
+	return ver, nil
 }
 
 func waitForWorldSaveComplete(logPath string, startOffset int64, timeout, pollInterval time.Duration) bool {
@@ -1246,13 +1184,6 @@ func initCurrentVersion(baseDir string) {
 					}
 				}
 			}
-		}
-	}
-
-	if _, err := os.Stat(filepath.Join(livePath, "ShooterGame")); err == nil {
-		if ver, err := probeGameVersion(livePath); err == nil && ver != "" {
-			log.Printf("[INFO] Initialized current ARK Version from live directory probe: v%s", ver)
-			SetCachedCurrentArkVersion(ver)
 		}
 	}
 }
