@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -570,6 +571,80 @@ func probeGameVersion(targetPath string) (string, error) {
 	return "", fmt.Errorf("version string not found in probe log file or stdout")
 }
 
+func waitForWorldSaveComplete(logPath string, startOffset int64, timeout, pollInterval time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		f, err := os.Open(logPath)
+		if err == nil {
+			info, statErr := f.Stat()
+			if statErr == nil {
+				offset := startOffset
+				if info.Size() < offset {
+					offset = 0 // log rotated or truncated
+				}
+				if info.Size() > offset {
+					if _, seekErr := f.Seek(offset, io.SeekStart); seekErr == nil {
+						chunk, readErr := io.ReadAll(f)
+						if readErr == nil && bytes.Contains(chunk, []byte("World Save Complete")) {
+							_ = f.Close()
+							return true
+						}
+					}
+				}
+			}
+			_ = f.Close()
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(pollInterval)
+	}
+}
+
+func gracefulSaveWorld(baseDir, instName, port, pass string) {
+	if port == "" || pass == "" {
+		return
+	}
+	logPath := filepath.Join(baseDir, fmt.Sprintf("Instance_%s", instName), "Saved", "Logs", "ShooterGame.log")
+	var startOffset int64
+	logExists := false
+	if info, err := os.Stat(logPath); err == nil {
+		startOffset = info.Size()
+		logExists = true
+	}
+
+	if _, err := runRconCommandWithTimeout(port, pass, "SaveWorld", 30*time.Second); err != nil {
+		log.Printf("[WARNING] RCON SaveWorld failed for %s: %v", instName, err)
+	}
+
+	if !logExists {
+		log.Printf("[WARNING] ShooterGame.log not found for %s (%s); waiting 15s for save to finish", instName, logPath)
+		time.Sleep(15 * time.Second)
+		return
+	}
+
+	if waitForWorldSaveComplete(logPath, startOffset, 30*time.Second, 500*time.Millisecond) {
+		log.Printf("[INFO] World save confirmed for %s", instName)
+		time.Sleep(3 * time.Second)
+	} else {
+		log.Printf("[WARNING] Timed out waiting for World Save Complete in ShooterGame.log for %s; proceeding with shutdown", instName)
+	}
+}
+
+func swapUpdateDirectories(livePath, tempPath, oldPath string) error {
+	_ = os.RemoveAll(oldPath)
+	if _, err := os.Stat(livePath); err == nil {
+		if err := os.Rename(livePath, oldPath); err != nil {
+			return fmt.Errorf("failed to rename live directory: %w", err)
+		}
+	}
+	if err := os.Rename(tempPath, livePath); err != nil {
+		_ = os.Rename(oldPath, livePath) // attempt rollback
+		return fmt.Errorf("failed to swap temp directory to live: %w", err)
+	}
+	return nil
+}
+
 func startDeferredRestartWorker() {
 	deferredWorkerMu.Lock()
 	if deferredWorkerStarted {
@@ -610,8 +685,8 @@ func startDeferredRestartWorker() {
 				status, _, _ := GetContainerStatus(instName)
 				if status != "running" || (port != "" && pass != "" && !hasPlayersOnline(port, pass)) {
 					log.Printf("[INFO] Deferred restart: server %s is empty/stopped. Rebooting instance to load updated minor version...", instName)
-					if status == "running" && port != "" && pass != "" {
-						_, _ = runRconCommand(port, pass, "SaveWorld")
+					if status == "running" {
+						gracefulSaveWorld(updateBaseDir, instName, port, pass)
 					}
 
 					_ = RunDockerCompose(updateBaseDir, instName, "restart")
@@ -625,6 +700,7 @@ func startDeferredRestartWorker() {
 					pendingRestartsMu.Unlock()
 
 					updateStateMu.Lock()
+					wasMinorUpdate := updateState.UpdateType == "minor"
 					updateState.PendingRestartServers = remaining
 					latestVer := updateState.LatestVersion
 					if latestVer != "" {
@@ -643,10 +719,7 @@ func startDeferredRestartWorker() {
 
 					channelID := cfg.Settings["Discord Channel ID"]
 					if channelID != "" {
-						updateStateMu.Lock()
-						upType := updateState.UpdateType
-						updateStateMu.Unlock()
-						if upType == "minor" {
+						if wasMinorUpdate {
 							SendDiscordMessage(channelID, fmt.Sprintf("🟢 **[Server Update]** Server `%s` restarted to load Minor Update%s (0 players online).", instName, verStr))
 						} else {
 							SendDiscordMessage(channelID, fmt.Sprintf("🟢 **[Server Reboot]** Server `%s` restarted for scheduled reboot / mod update (0 players online).", instName))
@@ -654,6 +727,13 @@ func startDeferredRestartWorker() {
 					}
 
 					if len(remaining) == 0 {
+						oldPath := filepath.Join(updateBaseDir, "ServerFiles", "arkserver_old")
+						go func() {
+							log.Printf("Background cleaning up old server files directory...")
+							_ = os.RemoveAll(oldPath)
+							log.Printf("Background cleanup complete.")
+						}()
+
 						initCurrentVersion(updateBaseDir)
 						updateStateMu.Lock()
 						curVer := updateState.CurrentVersion
@@ -661,7 +741,11 @@ func startDeferredRestartWorker() {
 						if curVer != "" {
 							verStr = fmt.Sprintf(" **v%s**", curVer)
 						}
-						SendGlobalDiscordMessage(fmt.Sprintf("🎉 **[POK Update]** All servers have successfully updated to Minor Version%s!", verStr))
+						if wasMinorUpdate {
+							SendGlobalDiscordMessage(fmt.Sprintf("🎉 **[POK Update]** All servers have successfully updated to Minor Version%s!", verStr))
+						} else {
+							SendGlobalDiscordMessage("🎉 **[Server Reboot]** All scheduled server reboots have completed!")
+						}
 					}
 				}
 			}
@@ -899,35 +983,13 @@ func runUpdateOrchestration(forceFreshInstall bool, forceImmediateReboot bool) {
 	updateState.UpdateType = updateType
 	updateStateMu.Unlock()
 
-	// 6. Perform directory swap atomically (takes milliseconds)
-	setUpdateState("updating", "Applying update files (swapping directories)...", current, latest)
-
-	if _, err := os.Stat(livePath); err == nil {
-		err = os.Rename(livePath, oldPath)
-		if err != nil {
-			setUpdateState("error", fmt.Sprintf("Failed to rename live directory: %v", err), current, latest)
-			return
-		}
-	}
-	err = os.Rename(tempPath, livePath)
-	if err != nil {
-		setUpdateState("error", fmt.Sprintf("Failed to swap temp directory to live: %v", err), current, latest)
-		_ = os.Rename(oldPath, livePath) // attempt rollback
-		return
-	}
-
-	// 8. Clean up old files in separate goroutine
-	go func() {
-		log.Printf("Background cleaning up old server files directory...")
-		_ = os.RemoveAll(oldPath)
-		log.Printf("Background cleanup complete.")
-	}()
-
-	newBuild, _ := getLocalBuildID()
-
-	// 7. Execute update branch (Major vs Minor)
+	// 6. Execute update branch (Major vs Minor)
 	if updateType == "major" {
-		SendGlobalDiscordMessage(fmt.Sprintf("🚨 **[POK Major Update]** ARK Version **v%s** (Build `%s`) is a **MAJOR UPDATE**! Initiating server reboot sequence...", updateState.LatestVersion, newBuild))
+		verBanner := ""
+		if probedVersion != "" {
+			verBanner = fmt.Sprintf(" **v%s**", probedVersion)
+		}
+		SendGlobalDiscordMessage(fmt.Sprintf("🚨 **[POK Major Update]** ARK Version%s (Build `%s`) is a **MAJOR UPDATE**! Initiating server reboot sequence...", verBanner, latest))
 
 		if len(activeInstances) > 0 {
 			updateSettingsMu.RLock()
@@ -941,14 +1003,14 @@ func runUpdateOrchestration(forceFreshInstall bool, forceImmediateReboot bool) {
 				if err == nil {
 					channelID := cfg.Settings["Discord Channel ID"]
 					if channelID != "" {
-						SendDiscordMessage(channelID, fmt.Sprintf("⚠️ **[Major Server Update]** A major game update (**v%s**) is ready. Server will save and restart in %d minute(s).", updateState.LatestVersion, gracePeriod))
+						SendDiscordMessage(channelID, fmt.Sprintf("⚠️ **[Major Server Update]** A major game update (%s) is ready. Server will save and restart in %d minute(s).", strings.TrimSpace(verBanner), gracePeriod))
 					}
 				}
 			}
 
 			earlyLogout := false
 			for remaining := gracePeriod; remaining > 0; remaining-- {
-				msg := fmt.Sprintf("Server shutting down for MAJOR update (v%s) in %d minute(s).", updateState.LatestVersion, remaining)
+				msg := fmt.Sprintf("Server shutting down for MAJOR update (%s) in %d minute(s).", strings.TrimSpace(verBanner), remaining)
 				for _, inst := range activeInstances {
 					if inst.RconPort != "" && inst.Password != "" {
 						_, _ = runRconCommand(inst.RconPort, inst.Password, fmt.Sprintf("ServerChat %q", msg))
@@ -968,36 +1030,71 @@ func runUpdateOrchestration(forceFreshInstall bool, forceImmediateReboot bool) {
 			}
 
 			if earlyLogout {
-				SendGlobalDiscordMessage("💾 **[POK Update]** All players logged out early. Rebooting active servers immediately...")
+				SendGlobalDiscordMessage("💾 **[POK Update]** All players logged out early. Saving and stopping active servers...")
 			}
 
-			// Save world
+			// Save world and wait for completion
 			for _, inst := range activeInstances {
-				if inst.RconPort != "" && inst.Password != "" {
-					_, _ = runRconCommand(inst.RconPort, inst.Password, "SaveWorld")
-				}
+				gracefulSaveWorld(updateBaseDir, inst.Name, inst.RconPort, inst.Password)
 			}
 
-			time.Sleep(5 * time.Second)
-
-			// Restart active instances
+			// Stop all active instances cleanly before swapping files
 			for _, inst := range activeInstances {
-				setUpdateState("updating", fmt.Sprintf("Restarting server container: %s...", inst.Name), current, latest)
-				_ = RunDockerCompose(updateBaseDir, inst.Name, "restart")
+				setUpdateState("updating", fmt.Sprintf("Stopping server container: %s...", inst.Name), current, latest)
+				_ = RunDockerCompose(updateBaseDir, inst.Name, "stop")
 			}
 		}
 
+		// Perform directory swap after servers are stopped
+		setUpdateState("updating", "Applying update files (swapping directories)...", current, latest)
+		if err := swapUpdateDirectories(livePath, tempPath, oldPath); err != nil {
+			setUpdateState("error", fmt.Sprintf("Failed to swap update directories: %v", err), current, latest)
+			for _, inst := range activeInstances {
+				_ = RunDockerCompose(updateBaseDir, inst.Name, "start")
+			}
+			return
+		}
+
+		// Clean up old files in separate goroutine
+		go func() {
+			log.Printf("Background cleaning up old server files directory...")
+			_ = os.RemoveAll(oldPath)
+			log.Printf("Background cleanup complete.")
+		}()
+
+		// Start previously active instances back up
+		for _, inst := range activeInstances {
+			setUpdateState("updating", fmt.Sprintf("Starting server container: %s...", inst.Name), current, latest)
+			_ = RunDockerCompose(updateBaseDir, inst.Name, "start")
+		}
+
+		newBuild, _ := getLocalBuildID()
 		if probedVersion != "" {
 			SetCachedCurrentArkVersion(probedVersion)
 		}
-		setUpdateState("idle", fmt.Sprintf("Major Update (v%s, Build %s) completed successfully!", updateState.LatestVersion, newBuild), newBuild, latest)
-		SendGlobalDiscordMessage(fmt.Sprintf("🎉 **[POK Update]** Major update **v%s** deployed successfully!", updateState.LatestVersion))
+		setUpdateState("idle", fmt.Sprintf("Major Update (%s, Build %s) completed successfully!", strings.TrimSpace(verBanner), newBuild), newBuild, latest)
+		SendGlobalDiscordMessage(fmt.Sprintf("🎉 **[POK Update]** Major update%s deployed successfully!", verBanner))
 
 	} else {
 		// Minor Update Path
+		setUpdateState("updating", "Applying update files (swapping directories)...", current, latest)
+		if err := swapUpdateDirectories(livePath, tempPath, oldPath); err != nil {
+			setUpdateState("error", fmt.Sprintf("Failed to swap update directories: %v", err), current, latest)
+			return
+		}
+
+		if len(activeInstances) == 0 {
+			go func() {
+				log.Printf("Background cleaning up old server files directory...")
+				_ = os.RemoveAll(oldPath)
+				log.Printf("Background cleanup complete.")
+			}()
+		}
+
+		newBuild, _ := getLocalBuildID()
 		verLabel := ""
-		if updateState.LatestVersion != "" {
-			verLabel = " **v" + updateState.LatestVersion + "**"
+		if probedVersion != "" {
+			verLabel = " **v" + probedVersion + "**"
 		}
 
 		log.Printf("[INFO] Minor Update%s staged. Servers remain online and will reboot when empty.", verLabel)

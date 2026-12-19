@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,25 +87,40 @@ func RunDockerCompose(baseDir, instanceName string, action string) error {
 	}
 
 	// Prepare the command arguments
-	var args []string
 	switch action {
 	case "start":
-		args = []string{"compose", "-f", composePath, "up", "-d"}
+		cmd := exec.Command("docker", "compose", "-f", composePath, "up", "-d")
+		cmd.Dir = instanceDir
+		if output, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("docker compose %s failed: %s: %w", action, string(output), err)
+		}
 	case "stop":
-		args = []string{"compose", "-f", composePath, "down"}
+		cmd := exec.Command("docker", "compose", "-f", composePath, "down", "-t", "120")
+		cmd.Dir = instanceDir
+		if output, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("docker compose %s failed: %s: %w", action, string(output), err)
+		}
 	case "restart":
-		args = []string{"compose", "-f", composePath, "up", "-d", "--force-recreate"}
+		// Stop with an explicit 120s grace period first so existing compose files
+		// without stop_grace_period don't get SIGKILLed after Docker's 10s default.
+		stopCmd := exec.Command("docker", "compose", "-f", composePath, "stop", "-t", "120")
+		stopCmd.Dir = instanceDir
+		if output, err := stopCmd.CombinedOutput(); err != nil {
+			log.Printf("[WARNING] docker compose stop -t 120 failed for %s: %s: %v", instanceName, string(output), err)
+		}
+		upCmd := exec.Command("docker", "compose", "-f", composePath, "up", "-d", "--force-recreate")
+		upCmd.Dir = instanceDir
+		if output, err := upCmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("docker compose %s failed: %s: %w", action, string(output), err)
+		}
 	case "pull":
-		args = []string{"compose", "-f", composePath, "pull"}
+		cmd := exec.Command("docker", "compose", "-f", composePath, "pull")
+		cmd.Dir = instanceDir
+		if output, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("docker compose %s failed: %s: %w", action, string(output), err)
+		}
 	default:
 		return fmt.Errorf("unsupported docker compose action: %s", action)
-	}
-
-	cmd := exec.Command("docker", args...)
-	cmd.Dir = instanceDir
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("docker compose %s failed: %s: %w", action, string(output), err)
 	}
 
 	// Trigger Discord status updates and boot monitoring if configured

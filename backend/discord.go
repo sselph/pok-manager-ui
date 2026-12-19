@@ -569,6 +569,10 @@ func handleDiscordMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate
 }
 
 func runRconCommand(rconPort, password, cmd string) (string, error) {
+	return runRconCommandWithTimeout(rconPort, password, cmd, 10*time.Second)
+}
+
+func runRconCommandWithTimeout(rconPort, password, cmd string, timeout time.Duration) (string, error) {
 	host := os.Getenv("RCON_HOST")
 	if host == "" {
 		host = os.Getenv("HOST_IP")
@@ -577,7 +581,7 @@ func runRconCommand(rconPort, password, cmd string) (string, error) {
 		host = "host.docker.internal"
 	}
 	addr := fmt.Sprintf("%s:%s", host, rconPort)
-	client, err := rcon.Dial(addr, password, rcon.SetDialTimeout(10*time.Second), rcon.SetDeadline(10*time.Second))
+	client, err := rcon.Dial(addr, password, rcon.SetDialTimeout(timeout), rcon.SetDeadline(timeout))
 	if err != nil {
 		return "", fmt.Errorf("RCON connection failed to %s: %w", addr, err)
 	}

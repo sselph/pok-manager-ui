@@ -128,8 +128,9 @@ type ComposeService struct {
 	Environment   []string `yaml:"environment"`
 	Ports         []string `yaml:"ports"`
 	Volumes       []string `yaml:"volumes"`
-	SecurityOpt   []string `yaml:"security_opt"`
-	MemLimit      string   `yaml:"mem_limit"`
+	SecurityOpt     []string `yaml:"security_opt"`
+	MemLimit        string   `yaml:"mem_limit"`
+	StopGracePeriod string   `yaml:"stop_grace_period,omitempty"`
 }
 
 // InstanceConfig contains parsed configurations for an instance.
@@ -286,8 +287,9 @@ func SaveInstanceConfig(baseDir, hostBaseDir, name, imageTag string, settings ma
 				Environment:   environment,
 				Ports:         ports,
 				Volumes:       volumes,
-				SecurityOpt:   []string{"seccomp=unconfined"},
-				MemLimit:      memLimit,
+				SecurityOpt:     []string{"seccomp=unconfined"},
+				MemLimit:        memLimit,
+				StopGracePeriod: "2m",
 			},
 		},
 	}
